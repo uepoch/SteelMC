@@ -28,6 +28,38 @@ const MAX_SLICE_LEN: usize = 256;
 /// The largest Vanilla noise cell height (overworld's is 8).
 const MAX_CELL_HEIGHT: usize = 16;
 
+const AIR_SKIP_CELL_WIDTH: i32 = 4;
+const AIR_SKIP_CELL_HEIGHT: i32 = 8;
+const AIR_SKIP_MAX_CORNER_DENSITY: f32 = -1.0e-5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AirCell {
+    Sample,
+    Verify,
+    Skip,
+}
+
+impl AirCell {
+    fn from_corners(corners: impl IntoIterator<Item = f32>, can_skip: bool) -> Self {
+        let mut cell = if can_skip { Self::Skip } else { Self::Verify };
+        for corner in corners {
+            if corner > 0.0 || corner.is_nan() {
+                return Self::Sample;
+            }
+            if cell == Self::Skip && !(f32::MIN..=AIR_SKIP_MAX_CORNER_DENSITY).contains(&corner) {
+                cell = Self::Verify;
+            }
+        }
+        cell
+    }
+
+    fn needs_z_row(cells: &[Self], corner_y: usize) -> bool {
+        // This row supplies the upper and lower endpoints of the adjoining cells.
+        (corner_y > 0 && cells[corner_y - 1] != Self::Skip)
+            || (corner_y < cells.len() && cells[corner_y] != Self::Skip)
+    }
+}
+
 /// Stores density values at cell corners for a single chunk and provides
 /// trilinear interpolation between corners for block-level resolution.
 ///
@@ -317,7 +349,16 @@ impl<N: DimensionNoises> NoiseChunk<N> {
         }
 
         let air_channels = N::final_density_nonpositive_channels();
-        let mut air_cells = vec![false; cell_count_y];
+        // At width 4, a rising X/Z lerp advances by at most 3/4 before
+        // rounding and at most 7/8 after rounding. Falling lerps stay between
+        // their endpoints. After both passes, the corner cutoff keeps the
+        // inputs normal even with the conservative 1/64 remaining magnitude.
+        // A rising Y step is at most |lower|/8. The last stored sample uses
+        // seven additions, whose rounding error is far below the remaining
+        // |lower|/8. A falling Y step cannot cross zero.
+        let skip_air_from_corners =
+            cell_width == AIR_SKIP_CELL_WIDTH && cell_height == AIR_SKIP_CELL_HEIGHT;
+        let mut air_cells = vec![AirCell::Sample; cell_count_y];
         let y_count = cell_height as usize;
         debug_assert!(y_count <= MAX_CELL_HEIGHT);
         let inverse_height = f32x4::splat(1.0 / cell_height as f32);
@@ -344,32 +385,43 @@ impl<N: DimensionNoises> NoiseChunk<N> {
                 let cell_min_x = (self.first_cell_x + cell_x_idx as i32) * cell_width;
                 let cell_min_z = (self.first_cell_z + cell_z_idx as i32) * cell_width;
                 for (cell_y_idx, air) in air_cells.iter_mut().enumerate() {
+                    let Some(channels) = air_channels else {
+                        *air = AirCell::Sample;
+                        continue;
+                    };
                     let cell_min_world_y = (self.cell_min_y + cell_y_idx as i32) * cell_height;
-                    *air = air_channels.is_some_and(|channels| {
-                        cell_min_world_y >= unsampled_air_min_y
-                            && !beardifier.is_some_and(|beard| {
-                                beard.may_affect(
-                                    IVec3::new(cell_min_x, cell_min_world_y, cell_min_z),
-                                    IVec3::new(
-                                        cell_min_x + cell_width - 1,
-                                        cell_min_world_y + cell_height - 1,
-                                        cell_min_z + cell_width - 1,
-                                    ),
-                                )
-                            })
-                            && channels.iter().all(|&ch| {
-                                let i0 = (z0_base + cell_y_idx) * MAX_INTERP + ch;
-                                let i1 = (z1_base + cell_y_idx) * MAX_INTERP + ch;
-                                [i0, i0 + MAX_INTERP, i1, i1 + MAX_INTERP]
-                                    .into_iter()
-                                    .all(|i| s0[i] <= 0.0 && s1[i] <= 0.0)
-                            })
+                    if cell_min_world_y < unsampled_air_min_y
+                        || beardifier.is_some_and(|beard| {
+                            beard.may_affect(
+                                IVec3::new(cell_min_x, cell_min_world_y, cell_min_z),
+                                IVec3::new(
+                                    cell_min_x + cell_width - 1,
+                                    cell_min_world_y + cell_height - 1,
+                                    cell_min_z + cell_width - 1,
+                                ),
+                            )
+                        })
+                    {
+                        *air = AirCell::Sample;
+                        continue;
+                    }
+
+                    let corners = channels.iter().flat_map(|&ch| {
+                        let i0 = (z0_base + cell_y_idx) * MAX_INTERP + ch;
+                        let i1 = (z1_base + cell_y_idx) * MAX_INTERP + ch;
+                        [i0, i0 + MAX_INTERP, i1, i1 + MAX_INTERP]
+                            .into_iter()
+                            .flat_map(move |i| [s0[i], s1[i]])
                     });
+                    *air = AirCell::from_corners(corners, skip_air_from_corners);
                 }
 
                 for z_in_cell in 0..cell_width as usize {
                     let factor_z = f32x4::splat(z_in_cell as f32 / cell_width as f32);
                     for corner_y in 0..corners_y {
+                        if skip_air_from_corners && !AirCell::needs_z_row(&air_cells, corner_y) {
+                            continue;
+                        }
                         let i0 = (z0_base + corner_y) * MAX_INTERP;
                         let i1 = (z1_base + corner_y) * MAX_INTERP;
                         let row = (z_in_cell * corners_y + corner_y) * channel_batches;
@@ -410,6 +462,11 @@ impl<N: DimensionNoises> NoiseChunk<N> {
                         let local_z = (cell_z_idx as i32 * cell_width + z_in_cell) as usize;
 
                         for cell_y_idx in (0..cell_count_y).rev() {
+                            let air_cell = air_cells[cell_y_idx];
+                            if air_cell == AirCell::Skip {
+                                continue;
+                            }
+                            let verify_air = air_cell == AirCell::Verify;
                             let cell_world_y = (self.cell_min_y + cell_y_idx as i32) * cell_height;
                             let row =
                                 (z_in_cell as usize * corners_y + cell_y_idx) * channel_batches;
@@ -433,7 +490,7 @@ impl<N: DimensionNoises> NoiseChunk<N> {
                                     }
                                 }
 
-                                if air_cells[cell_y_idx]
+                                if verify_air
                                     && air_channels.is_some_and(|channels| {
                                         Self::channels_are_nonpositive(
                                             &values_by_y[..y_count],
@@ -469,7 +526,7 @@ impl<N: DimensionNoises> NoiseChunk<N> {
                                             }
                                         }
                                     };
-                                let first_batches = if air_cells[cell_y_idx] {
+                                let first_batches = if verify_air {
                                     proving_batches
                                 } else {
                                     all_batches
@@ -477,7 +534,7 @@ impl<N: DimensionNoises> NoiseChunk<N> {
 
                                 fill_batches(first_batches, &mut values_by_y);
 
-                                if air_cells[cell_y_idx]
+                                if verify_air
                                     && air_channels.is_some_and(|channels| {
                                         Self::channels_are_nonpositive(
                                             &values_by_y[..y_count],
@@ -666,7 +723,7 @@ impl<N: DimensionNoises> NoiseChunk<N> {
 mod tests {
     use steel_utils::random::{Random, legacy_random::LegacyRandom, xoroshiro::Xoroshiro};
 
-    use super::NoiseChunk;
+    use super::{AIR_SKIP_MAX_CORNER_DENSITY, AirCell, NoiseChunk};
     use crate::density::{ColumnCache, DimensionNoises, NoiseSettings};
     use crate::density_functions::{
         end::EndNoises, nether::NetherNoises, overworld::OverworldNoises,
@@ -762,10 +819,39 @@ mod tests {
     }
 
     #[test]
+    fn corners_at_the_rounding_cutoff_skip_but_closer_corners_verify() {
+        let mut corners = [AIR_SKIP_MAX_CORNER_DENSITY; 8];
+        assert_eq!(AirCell::from_corners(corners, true), AirCell::Skip);
+        assert_eq!(AirCell::from_corners(corners, false), AirCell::Verify);
+
+        corners[7] = AIR_SKIP_MAX_CORNER_DENSITY.next_up();
+        assert_eq!(AirCell::from_corners(corners, true), AirCell::Verify);
+        corners[7] = f32::NEG_INFINITY;
+        assert_eq!(AirCell::from_corners(corners, true), AirCell::Verify);
+        corners[7] = f32::NAN;
+        assert_eq!(AirCell::from_corners(corners, true), AirCell::Sample);
+    }
+
+    #[test]
+    fn z_rows_are_kept_for_both_endpoints_of_sampled_cells() {
+        let cells = [
+            AirCell::Skip,
+            AirCell::Verify,
+            AirCell::Sample,
+            AirCell::Skip,
+        ];
+        assert!(!AirCell::needs_z_row(&cells, 0));
+        assert!(AirCell::needs_z_row(&cells, 1));
+        assert!(AirCell::needs_z_row(&cells, 2));
+        assert!(AirCell::needs_z_row(&cells, 3));
+        assert!(!AirCell::needs_z_row(&cells, 4));
+    }
+
+    #[test]
     fn air_column_rejects_rounding_overshoot() {
         let lower = -5.0 * f32::from_bits(1);
         let upper = 0.0_f32;
-        assert!(lower <= 0.0 && upper <= 0.0);
+        assert_eq!(AirCell::from_corners([lower, upper], true), AirCell::Verify);
         let step = (upper - lower) * (1.0 / 8.0);
         let mut value = lower + step * 0.0;
         let mut values_by_y = [[0.0; super::MAX_INTERP]; 8];
